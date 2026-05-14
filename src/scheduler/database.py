@@ -130,39 +130,56 @@ class SchedulerDatabase:
     # =========================================================================
 
     def get_schedule(self, schedule_id: str) -> Optional[Schedule]:
-        """Get a schedule by ID."""
+        """Get a schedule by ID. Excludes soft-deleted (#834 Phase 1b)."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM agent_schedules WHERE id = ?", (schedule_id,))
+            cursor.execute(
+                "SELECT * FROM agent_schedules WHERE id = ? AND deleted_at IS NULL",
+                (schedule_id,),
+            )
             row = cursor.fetchone()
             return self._row_to_schedule(row) if row else None
 
     def list_all_enabled_schedules(self) -> List[Schedule]:
-        """List all enabled schedules."""
+        """List all enabled schedules.
+
+        Excludes soft-deleted schedules (#834 Phase 1b) — this is the
+        primary firing list, so a soft-deleted schedule must not appear
+        here.
+        """
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT * FROM agent_schedules WHERE enabled = 1
+                SELECT * FROM agent_schedules
+                WHERE enabled = 1 AND deleted_at IS NULL
                 ORDER BY agent_name, name
             """)
             return [self._row_to_schedule(row) for row in cursor.fetchall()]
 
     def list_all_schedules(self) -> List[Schedule]:
-        """List all schedules (enabled and disabled) for sync detection."""
+        """List all schedules (enabled and disabled) for sync detection.
+
+        Excludes soft-deleted (#834 Phase 1b).
+        """
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM agent_schedules
+                WHERE deleted_at IS NULL
                 ORDER BY agent_name, name
             """)
             return [self._row_to_schedule(row) for row in cursor.fetchall()]
 
     def list_agent_schedules(self, agent_name: str) -> List[Schedule]:
-        """List all schedules for a specific agent."""
+        """List all schedules for a specific agent.
+
+        Excludes soft-deleted (#834 Phase 1b).
+        """
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT * FROM agent_schedules WHERE agent_name = ?
+                SELECT * FROM agent_schedules
+                WHERE agent_name = ? AND deleted_at IS NULL
                 ORDER BY name
             """, (agent_name,))
             return [self._row_to_schedule(row) for row in cursor.fetchall()]
