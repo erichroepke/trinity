@@ -34,6 +34,7 @@ Admin-only page for managing system-wide configuration including API keys (Anthr
   - `GET /api/settings/mcp-url` - Get MCP URL config (any auth user) (#76)
   - `PUT /api/settings/mcp-url` - Set custom MCP URL (admin-only) (#76)
   - `DELETE /api/settings/mcp-url` - Reset MCP URL to auto-detect (admin-only) (#76)
+  - `GET /api/settings/feature-flags` - Public-safe UI feature flags (any auth user; see [Feature Flags](#feature-flags) section)
   - `POST /api/agents/avatars/generate-defaults` - Generate avatars for agents without one (AVATAR-003, see [agent-avatars.md](agent-avatars.md))
 
 ---
@@ -261,6 +262,8 @@ Defined in `src/backend/services/settings_service.py` (lines 23-33):
 | `get_setting(key, default)` | 59-62 | Get setting from DB with fallback |
 | `get_github_pat()` | 71-76 | Get GitHub PAT (DB or env var) |
 | `get_ops_setting(key, as_type)` | 85-100 | Get ops setting with type conversion |
+| `is_session_tab_enabled()` | 152-173 | Session tab UI flag — DB → env → True default (GA 2026-05-04) |
+| `is_workspace_enabled()` | 179-200 | Agent Workspace flag — DB → env → False default (BETA, opt-in, #860) |
 
 **Hierarchy for API Keys**:
 1. Database setting (if exists)
@@ -415,6 +418,91 @@ Templates stored as JSON in `system_settings` table under key `github_templates`
 
 ---
 
+## Feature Flags
+
+A curated allowlist of UI-relevant flags is exposed via `GET /api/settings/feature-flags` (`routers/settings.py:107-135`) so the frontend can decide which optional surfaces to render. Auth is required (any role), but no admin gate — these flags reveal nothing sensitive.
+
+### Endpoint
+
+```python
+# routers/settings.py:107-135
+@router.get("/feature-flags")
+async def get_public_feature_flags(current_user: User = Depends(get_current_user)):
+    voice_available = VOICE_ENABLED and bool(GEMINI_API_KEY)
+    return {
+        "session_tab_enabled": settings_service.is_session_tab_enabled(),
+        "voice_available": voice_available,
+        "workspace_available": voice_available and settings_service.is_workspace_enabled(),
+        "platform_default_model": settings_service.get_platform_default_model(),
+    }
+```
+
+### Flag Catalogue
+
+| Flag | Default | Resolution Order | Gates |
+|------|---------|------------------|-------|
+| `session_tab_enabled` | `True` (GA 2026-05-04) | `system_settings.session_tab_enabled` → `SESSION_TAB_ENABLED` env (only `"false"`/`"0"`/`"no"` opts out) → `True` | Session tab in `AgentDetail.vue` + `/api/agents/{name}/session*` endpoints (see [session-tab.md](session-tab.md)) |
+| `voice_available` | computed | `VOICE_ENABLED` env AND `GEMINI_API_KEY` env (both must be truthy) | Voice button on agent header; not user-toggleable — infrastructure-level (see [voice-chat.md](voice-chat.md)) |
+| `workspace_available` | `False` (BETA, #860) | `voice_available` AND (`system_settings.workspace_enabled` → `WORKSPACE_ENABLED` env (only `"true"`/`"1"`/`"yes"` opts in) → `False`) | Agent Workspace button (`AgentHeader.vue`) + `/agents/:name/workspace` route guard in `router/index.js` |
+| `platform_default_model` | `null` | `system_settings.platform_default_model` (admin-set) | Used by frontend as default selection in model picker |
+
+### Resolution Pattern
+
+All flag accessors follow the same three-tier pattern in `settings_service.py`:
+
+```python
+def is_workspace_enabled(self) -> bool:
+    # 1. DB row wins if present (admin-set via PUT /api/settings/{key})
+    stored = self.get_setting('workspace_enabled')
+    if stored is not None:
+        return str(stored).lower() in ("true", "1", "yes")
+    # 2. Env var as fallback (opt-in semantics — must explicitly enable)
+    env_val = os.getenv('WORKSPACE_ENABLED', '').strip().lower()
+    if env_val in ("true", "1", "yes"):
+        return True
+    # 3. Hard-coded default (False for BETA, True for GA)
+    return False
+```
+
+Session tab inverts the env semantics (opt-out only): `SESSION_TAB_ENABLED` is only honoured as `"false"`/`"0"`/`"no"` to disable; the default is `True` because the feature has reached GA.
+
+### Frontend Wiring
+
+The `sessions.js` Pinia store (`src/frontend/src/stores/sessions.js`) holds `sessionTabEnabled`, `voiceAvailable`, and `workspaceAvailable` state, populated by a single `fetchFeatureFlags()` call on app boot.
+
+| Surface | Consumer | Gate |
+|---------|----------|------|
+| Session tab | `AgentDetail.vue` | `v-if="sessionTabEnabled"` on the tab button + route guard |
+| Voice button | `AgentHeader.vue` | `v-if="voiceAvailable"` |
+| Workspace button | `AgentHeader.vue` | `v-if="workspaceAvailable"` (changed from `voiceAvailable` in #860, 2026-05-16) |
+| Workspace route | `router/index.js` | `beforeEnter` guard redirects `/agents/:name/workspace` to `AgentDetail` when `workspaceAvailable` is `false` — closes the URL-bypass surface |
+
+### Admin Toggle
+
+To opt into Agent Workspace on a deployment:
+
+```bash
+# Option 1: env var (per-container)
+WORKSPACE_ENABLED=true
+
+# Option 2: DB row (cluster-wide, survives env rotation)
+curl -X PUT http://localhost:8000/api/settings/workspace_enabled \
+  -H "Authorization: Bearer <admin-jwt>" \
+  -H "Content-Type: application/json" \
+  -d '{"value": "true"}'
+```
+
+DB row takes precedence over env. The `voice_available` precondition is enforced server-side — flipping `workspace_enabled` without `VOICE_ENABLED` + `GEMINI_API_KEY` leaves `workspace_available=false` in the response.
+
+### Tests
+
+| Test | File | Description |
+|------|------|-------------|
+| `TestFeatureFlagsEndpoint::test_default_off` | `tests/test_platform_default_model.py` | Default deployment returns `workspace_available=false` |
+| `TestFeatureFlagsEndpoint::test_keys_present` | `tests/test_platform_default_model.py` | All expected keys (`session_tab_enabled`, `voice_available`, `workspace_available`, `platform_default_model`) present in response |
+
+---
+
 ## Related Flows
 
 - **Upstream**: [first-time-setup.md](first-time-setup.md) - Initial admin password and API key configuration
@@ -423,6 +511,8 @@ Templates stored as JSON in `system_settings` table under key `github_templates`
 - **Related**: [internal-system-agent.md](internal-system-agent.md) - Ops settings affect fleet health checks
 - **Related**: [ssh-access.md](ssh-access.md) - `ssh_access_enabled` setting controls MCP tool availability
 - **Related**: [agent-avatars.md](agent-avatars.md) - Default avatar generation endpoint and image generation pipeline (AVATAR-003)
+- **Gated by `session_tab_enabled`**: [session-tab.md](session-tab.md) - Session tab UI surface
+- **Gated by `workspace_available`**: [voice-chat.md](voice-chat.md) - Voice chat + Agent Workspace surface (#860)
 
 ---
 
@@ -509,6 +599,7 @@ Templates stored as JSON in `system_settings` table under key `github_templates`
 
 | Date | Change |
 |------|--------|
+| 2026-05-16 | **#860 Agent Workspace feature flag**: Added new "Feature Flags" section covering `GET /api/settings/feature-flags`, the `is_session_tab_enabled()` / `is_workspace_enabled()` accessors in `settings_service.py`, the DB → env → default resolution pattern, the catalogue of currently-exposed flags (`session_tab_enabled`, `voice_available`, `workspace_available`, `platform_default_model`), and the frontend wiring through `sessions.js` + `AgentHeader.vue` + `router/index.js` route guard. `workspace_available` is gated by both voice infrastructure (`VOICE_ENABLED` + `GEMINI_API_KEY`) AND admin opt-in (`WORKSPACE_ENABLED` env or `workspace_enabled` DB row); default is `False` (BETA). |
 | 2026-03-08 | **AVATAR-003 Default Avatars**: Added Default Avatars card documentation. New UI section (lines 1054-1092), state refs, generateDefaultAvatars() method, test case. Backend endpoint documented in agent-avatars.md. |
 | 2026-03-04 | **TMPL-001 GitHub Templates Configuration**: Added admin UI and API endpoints for configuring which GitHub repos appear as agent templates. New section with data flow, endpoints, service layer, and storage details. Updated overview, entry points, related flows. |
 | 2026-01-13 | Initial documentation for Platform Settings feature flow |

@@ -314,7 +314,7 @@ import { getStatusFromStreamEvent, MIN_LABEL_DISPLAY_MS, HEARTBEAT_TIMEOUT_MS } 
 
 > **Note (2026-04-13)**: `PublicLinkCreate`, `PublicLinkUpdate`, `PublicLink`, and `PublicLinkWithUrl` no longer carry a `require_email` field. The owner UI sets email-required-ness via the agent-level Channel Access Policy (see [unified-channel-access-control.md](unified-channel-access-control.md)), not per-link. `PublicLinkInfo.require_email` remains but is populated from `agent_ownership.require_email`.
 
-> **Note (SITE-001, 2026-05-03)**: `PublicLinkCreate` now accepts an optional `link_type: str = "chat"` field (`"chat"` or `"site"`). `PublicLink` and `PublicLinkWithUrl` carry `link_type: str`. `_build_public_url()` and `_build_external_url()` accept `link_type` and emit `/site/{token}/` (with trailing slash) for site links instead of `/chat/{token}`.
+> **Note (SITE-001, RETIRED 2026-05-17 by #865)**: SITE-001 added a `link_type: str = "chat"` field to `PublicLinkCreate` / `PublicLink` / `PublicLinkWithUrl` (`"chat"` or `"site"`) and made `_build_public_url()` / `_build_external_url()` emit `/site/{token}/` for site links. The site reverse-proxy was retired in #865 — see [Agent Website Proxy section](#agent-website-proxy-site-001--issue-633) below for what was removed and what was kept for SITE-002 reuse. The Pydantic models still carry `link_type` because the DB column was preserved.
 
 ## Database Schema
 
@@ -331,7 +331,7 @@ import { getStatusFromStreamEvent, MIN_LABEL_DISPLAY_MS, HEARTBEAT_TIMEOUT_MS } 
 | enabled | INTEGER | 1=active, 0=disabled |
 | name | TEXT | Optional friendly name |
 | require_email | INTEGER | **DEPRECATED (2026-04-13)** — retained for the legacy `slack_link_connections` join in `db/slack.py`; no longer read by public web chat. Source of truth is `agent_ownership.require_email`. Migration `public_link_require_email_unified` ORed any legacy `1` values into the agent-level flag. |
-| type | TEXT | `'chat'` (default) or `'site'` (SITE-001). Added by migration `public_links_type`. |
+| type | TEXT | `'chat'` (default) or `'site'`. Added by migration `public_links_type` (SITE-001). Column **kept** after SITE-001 retirement in #865 for SITE-002 reuse; only `'chat'` is honoured by the runtime today. |
 
 ### public_link_verifications
 
@@ -467,11 +467,11 @@ PUBLIC_CHAT_URL=
 | `src/backend/db/schema.py` | Table definitions including `public_user_memory` (lines 360-371) and index (line 694) |
 | `src/backend/db/migrations.py` | Migration #28 `_migrate_public_user_memory_table`; `_migrate_public_link_require_email_unified` (2026-04-13) — ORs legacy per-link `require_email=1` into `agent_ownership.require_email=1` |
 | `src/backend/services/platform_prompt_service.py` | `format_user_memory_block()` helper (line 97) |
-| `src/backend/routers/public_links.py` | Owner CRUD endpoints; `_build_public_url()` / `_build_external_url()` now accept `link_type` and emit `/site/{token}/` for site links |
+| `src/backend/routers/public_links.py` | Owner CRUD endpoints; `_build_public_url()` / `_build_external_url()` accept `link_type` (carry-over from SITE-001; site branch removed in #865 — all live links resolve as chat) |
 | `src/backend/routers/public_links.py:30-39` | URL builders: `_build_public_url(token, link_type)`, `_build_external_url(token, link_type)` |
 | `src/backend/routers/public_links.py:42-61` | `_link_to_response()` - converts DB dict to API model |
 | `src/backend/routers/public.py` | Public endpoints (764 lines, includes THINK-001 async mode, SSE proxy, status polling) |
-| `src/backend/routers/site.py` | **SITE-001**: reverse-proxy router for `type='site'` links (see section below) |
+| ~~`src/backend/routers/site.py`~~ | **REMOVED in #865 (2026-05-17)**: SITE-001 reverse-proxy router retired — see [Agent Website Proxy section](#agent-website-proxy-site-001--issue-633) below. |
 | `src/backend/services/task_execution_service.py` | Unified task execution lifecycle (EXEC-024) |
 | `src/backend/services/email_service.py` | Email sending service |
 | `src/backend/db_models.py:301-374` | Pydantic models |
@@ -488,10 +488,10 @@ PUBLIC_CHAT_URL=
 | `src/frontend/src/views/PublicChat.vue` | Public chat page (786 lines, THINK-001 SSE streaming + shared components) |
 | `src/frontend/src/components/chat/index.js` | Shared component exports (ChatMessages, ChatInput, ChatBubble, ChatLoadingIndicator) |
 | `src/frontend/src/utils/execution-status.js` | Shared status mapping utilities (THINK-001) |
-| `src/frontend/src/components/PublicLinksPanel.vue` | Owner panel — now includes Chat/Website type selector in create modal, "Website" badge on site links |
+| `src/frontend/src/components/PublicLinksPanel.vue` | Owner panel — "Website" type selector / badge removed in #865 (chat is now the only live link type) |
 | `src/frontend/src/components/SharingPanel.vue` | Embeds PublicLinksPanel (lines 82-83, 92) |
 | `src/frontend/src/router/index.js:18-22` | Route definition |
-| `src/frontend/nginx.conf` | **SITE-001**: `location /site/` block added to proxy site link requests to backend |
+| ~~`src/frontend/nginx.conf` `location /site/`~~ | **REMOVED in #865 (2026-05-17)**: SITE-001 nginx proxy block retired. |
 
 ### Tests
 

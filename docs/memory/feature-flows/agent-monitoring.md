@@ -494,10 +494,41 @@ class MonitoringService:
             await asyncio.sleep(self.config.docker_check_interval)
 
     async def _run_check_cycle(self):
+        # #853/#675: check every agent, not just running ones.
+        # `list_all_agents_fast()` already passes `all=True`, so stopped/
+        # exited/crashed containers (normalised to status="stopped") are
+        # included. The previous filter `status == "running"` excluded
+        # down agents from every cycle — their `agent_health_checks`
+        # rows never refreshed, producing months-stale rollups, which
+        # is exactly the case monitoring exists to surface.
         agents = list_all_agents_fast()
-        running_agents = [a.name for a in agents if a.status == "running"]
-        await perform_fleet_health_check(running_agents, self.config, store_results=True)
+        all_agent_names = [a.name for a in agents]
+        if not all_agent_names:
+            return
+
+        running_count = sum(1 for a in agents if a.status == "running")
+        stopped_count = len(all_agent_names) - running_count
+        cycle_start = time.monotonic()
+
+        fleet = await perform_fleet_health_check(
+            all_agent_names, self.config, store_results=True
+        )
+
+        # Structured per-pass log so a stalled / partial pass is observable
+        # in Vector next time instead of inferred months later (#853).
+        s = fleet.summary
+        logger.info(
+            "fleet_health_check pass complete: "
+            "agents=%d (running=%d stopped=%d) "
+            "healthy=%d degraded=%d unhealthy=%d critical=%d unknown=%d "
+            "duration_ms=%d",
+            len(all_agent_names), running_count, stopped_count,
+            s.healthy, s.degraded, s.unhealthy, s.critical, s.unknown,
+            int((time.monotonic() - cycle_start) * 1000),
+        )
 ```
+
+**Note (#853, 2026-05-15)**: `perform_fleet_health_check` is per-agent isolated via `asyncio.gather(..., return_exceptions=True)` + per-result handling — the months-stale prod symptom was the running-only filter above, not missing isolation. A long-down agent now settles to "unhealthy, circuit dormant, last-checked ≤ dormant window ago" instead of literal months-stale data; the #631 dormant short-circuit still bounds cost for hard-down agents (synthetic detail, no DB writes).
 
 ### Alert Service (`src/backend/services/monitoring_alerts.py`)
 
@@ -881,6 +912,7 @@ Monitoring service stopped
 
 | Date | Changes |
 |------|---------|
+| 2026-05-15 | **Fleet check covers stopped agents, not just running (#853, #675)**: `_run_check_cycle()` no longer filters `list_all_agents_fast()` by `status == "running"` before invoking `perform_fleet_health_check`. The prior filter excluded stopped/exited/crashed agents from every cycle — their `agent_health_checks` row never refreshed, so production showed 8/9 agents last-refreshed 2026-02-23..04-28 while the one running agent stayed current. A down agent is the case monitoring most needs to surface, so the filter was logically backwards. New behaviour: every Trinity agent is checked each cycle; stopped containers produce a correct "docker exited / unreachable → unhealthy" record. Also added a structured per-pass INFO log (`fleet_health_check pass complete: agents=N (running=R stopped=S) healthy=.. degraded=.. unhealthy=.. critical=.. unknown=.. duration_ms=..`) so a stalled / partial pass is observable in Vector next time. The #631 dormant short-circuit still bounds cost for hard-down agents (synthetic detail, no DB writes). Per-agent isolation in `perform_fleet_health_check` (`asyncio.gather(..., return_exceptions=True)`) was already correct — confirmed not the bug. Regression tests: `tests/unit/test_fleet_check_covers_all_agents.py` (running+stopped both checked, all-stopped fleet still checked — the exact months-stale prod shape, zero-agent no-op, pass-summary log emitted with correct counts). |
 | 2026-05-12 | **Circuit-breaker classification mirrored on the /health probe (#474)**: `check_network_health()` now lazy-imports `CIRCUIT_FAILURE_EXCEPTIONS` / `TRANSIENT_TRANSPORT_EXCEPTIONS` from `services/agent_client.py` and applies the same rule as inline `/api/*` requests. Any HTTP response (200..599) records circuit success so stale failure counters clear as soon as the agent answers. Only `ConnectError`/`ConnectTimeout` increment the failure counter; read-timeouts, pool exhaustion, mid-write broken-pipe/reset, and garbled framing surface as `reachable=False` but don't poison the circuit. `aggregate_health()` adds an explicit `network.status_code >= 500 → UNHEALTHY` branch (`monitoring_service.py:419`) so a wedged-but-listening agent isn't silently HEALTHY under the new rule. |
 | 2026-03-03 | **SUB-002 credential monitoring removal**: Removed credential file checks from `check_business_health()`, `aggregate_health()`, and `perform_health_check()`. Removed `alert_subscription_credentials_missing()` from `monitoring_alerts.py`. Removed auto-remediation via `inject_subscription_on_start()`. `credential_status` field deprecated (always `None`). Tokens now injected as container env vars. |
 | 2026-02-23 | **Admin-only access restriction**: NavBar "Health" link now requires admin (`v-if="isAdmin"` at NavBar.vue:26), route meta updated to `requiresAdmin: true` (router/index.js:39). Frontend Layer section already documented this correctly. |
