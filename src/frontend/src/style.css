@@ -7,6 +7,15 @@
    don't shift horizontally. Issue #954. */
 html {
   scrollbar-gutter: stable;
+  @apply bg-gray-100;
+}
+
+/* The browser paints overscroll from the document canvas, not #app. Keep the
+   root canvas aligned with the application shell so long dark pages never
+   reveal the browser's default white background at their bottom edge. */
+html.dark {
+  @apply bg-gray-900;
+  color-scheme: dark;
 }
 
 /* Theme transition for smooth dark mode switching */
